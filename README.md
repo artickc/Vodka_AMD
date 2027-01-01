@@ -2,9 +2,11 @@
   <img src="docs/screenshots/1798809583672.jpg" alt="VODKA_AMD - GPU Compatibility Runtime & Shader Layer" width="100%" />
 </p>
 
-# Vodka_AMD — Experimental AMD RDNA 2 Fork of VODKA (`v1.1.5-amd.2` · Early Experimental Build)
+# Vodka_AMD — Experimental AMD RDNA 2 Fork of VODKA (`v1.1.5-amd.3` · Early Experimental Build)
 
 > **⚠️ Early Experimental Build — Vodka Continued 1.1.5 Base, 8 GB Pool Floor Trim in Launcher, AnyX Incremental Delta Merge & 40–42 FPS @ 5.4 GB VRAM**
+>
+> **`v1.1.5-amd.3`** adds opt-in **XeSS frame generation 3x and 4x on cards that are not Intel's** (`LARP_XESS_FG_UNLOCK=1`, XeSS SDK 3.0.2 libraries; [#11](https://github.com/Momenzi/Vodka_AMD/issues/11)). Off by default, and outside what Intel supports.
 >
 > **`v1.1.5-amd.2`** exposes the opt-in **Pool floor trim (8 GB)** (`LARP_POOL_FLOOR_TRIM_MB`) directly in the Launcher under **Settings → Advanced → Memory** (all 13 locales, Auto by default), updates **AnyX** to `v1.1.5`'s 185-file shader pack with fast **incremental delta merge** for `blobs.anyxpso`, compiles `vodka.exe` with the verified **FidelityFX SDK v2.4.0 FSR 3.1 Frame Generation patches**, and adds `scripts/amd-fps-probe.ps1` for A/B FPS/VRAM/GPU-pass profiling. See "What's New in `v1.1.5-amd.2`" below.
 >
@@ -103,6 +105,10 @@
 </p>
 
 *(Generated directly from a real 116-minute continuous gameplay log via [`scripts/telemetry-chart.ps1`](scripts/telemetry-chart.ps1): `1,203` 5-second windows, `29.6 / 30.2 FPS` avg/median, `51.4% ≥ 30 FPS`, `5.95 GB` avg VRAM, `4.73 ms` avg CPU prep, `0` crashes.)*
+
+## What's New in `v1.1.5-amd.3` (Early Experimental Build)
+
+1. **Opt-in XeSS frame generation 3x and 4x on non-Intel cards (`LARP_XESS_FG_UNLOCK=1`):** Intel's library answers 2x on AMD and NVIDIA cards. With the switch set and 3x or 4x chosen (`LARP_XESS_FG=3|4`), the runtime raises that limit in the loaded XeSS SDK 3.0.2 libraries; any other library build is left alone. The method is the host unlock of [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) (MIT). Measured on an RX 6600 XT 8 GB at 2560x1080 with FSR 4 quality and ray tracing, at equal scene load: 2x 24.3 real fps with 46 to 60 pictures shown, 3x 21.0 to 22.4 with 63 to 76, 4x 18.6 with 69 to 73. Full notes: [CHANGELOG.md](CHANGELOG.md).
 
 ## What's New in `v1.1.5-amd.2` (Early Experimental Build)
 

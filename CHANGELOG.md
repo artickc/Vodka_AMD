@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 1.1.5-amd.3 - Opt-in XeSS Frame Generation 3x and 4x on Non-Intel Cards
+
+**Upgrade from v1.1.5-amd.2.** The replacement shader pack and the `larp-shader` translation are unchanged, so the pipeline and driver caches of `v1.1.5-amd.2` stay valid. Nothing changes unless the new switch is set.
+
+⚠️ Measured on one PC only: Radeon RX 6600 XT 8 GB, Core i9-10900K, 2560x1080 output with FSR 4 quality, ray tracing on, HDR.
 
 ### What is new
 - **XeSS frame generation 3x and 4x on cards that are not Intel's, opt-in (`LARP_XESS_FG_UNLOCK=1`)** ([#11](https://github.com/Momenzi/Vodka_AMD/issues/11)). Intel's library answers one generated frame (2x) on AMD and NVIDIA cards. With the switch set and 3x or 4x asked for (`LARP_XESS_FG=3|4`, or the XeSS generator with that multiplier), the runtime raises that limit in the two loaded libraries (`libxess_fg.dll`, `libxell.dll`) before the first context is made; nothing on disk changes. It applies only to the library pair of XeSS SDK 3.0.2 (XeSS frame generation 1.3.1): every place is compared byte for byte first, and any other build is left as it is, at the library's own limit. The method is the host unlock of [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) (MIT). This is outside what Intel supports. Off by default. Runtime-only: the pipeline cache key does not change.
