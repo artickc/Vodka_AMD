@@ -539,6 +539,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // The streamed pool budget's trim (`pager`): a memory budget, read once
     // as the pool opens; it reaches no pipeline's description.
     "LARP_POOL_FLOOR_TRIM_MB",
+    "LARP_POOL_HOLD_NEAR_BUDGET_MB",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];

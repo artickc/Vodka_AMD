@@ -629,6 +629,9 @@ pub(crate) fn pressure_tick(frame: u64) {
     }
     let periodic = window.observe(frame, card, refused);
     drop(g);
+    if let Some(f) = valid_card {
+        note_near_budget(f, used, next_budget.unwrap_or(budget));
+    }
     if changed.is_some() {
         tracing::info!(
             budget_refused_total = budget_total,
@@ -661,6 +664,40 @@ fn texture_heap_room() -> u64 {
     crate::texheap::bytes().map_or(0, |[heaps, taken]| {
         heaps.saturating_sub(taken).saturating_sub(crate::texheap::block())
     })
+}
+
+/// Says, at most once in two seconds, what the card held when its use came
+/// within 64 MiB of the system's budget: the periodic summary shows a
+/// moment half a minute apart and not the peak.
+fn note_near_budget(f: Figures, pool: u64, pool_budget: u64) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if f.used.saturating_add(64 << 20) < f.budget {
+        return;
+    }
+    let now = crate::host::moment() & 0xffff_ffff;
+    let last = LAST.load(Relaxed);
+    if now.saturating_sub(last) < 20 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let mb = |b: u64| b >> 20;
+    let pools = crate::hostmem::now()
+        .largest(crate::hostmem::Place::Card)
+        .iter()
+        .map(|(pool, bytes)| format!("{pool:?} {}", mb(*bytes)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rt = crate::rt::memory();
+    tracing::info!(
+        rt_slabs_mb = mb(rt.slabs),
+        rt_leased_mb = mb(rt.leased),
+        card_mb = mb(f.used),
+        budget_mb = mb(f.budget),
+        pool_mb = mb(pool),
+        pool_budget_mb = mb(pool_budget),
+        heap_room_mb = mb(texture_heap_room()),
+        pools,
+        "card memory: near the system's budget"
+    );
 }
 
 /// Frames between two [`summary`] lines (about half a minute at 30).

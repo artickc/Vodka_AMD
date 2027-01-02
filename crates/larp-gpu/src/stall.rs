@@ -333,6 +333,15 @@ impl PlannedSince {
 }
 
 /// Starts the thread that watches for stalls, once.
+/// How long the title has begun no frame, in milliseconds, as this module's
+/// thread last saw it (every 100 ms); 0 while frames come, during a planned
+/// wait, and where the thread does not run.
+static STALLED_MS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn stalled_ms() -> u64 {
+    STALLED_MS.load(Relaxed)
+}
+
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     if after_s() == 0 {
@@ -366,9 +375,11 @@ pub(crate) fn start() {
                     // As if the frame began anew when the wait is over.
                     freeze = Default::default();
                     (frame, since, said, checked_s) = (now, std::time::Instant::now(), 0, 0);
+                    STALLED_MS.store(0, Relaxed);
                     continue;
                 }
                 let ms = since.elapsed().as_millis() as u64;
+                STALLED_MS.store(if now != frame { 0 } else { ms }, Relaxed);
                 if now != frame {
                     freeze.ended(frame, ms);
                     (frame, since, said, checked_s) = (now, std::time::Instant::now(), 0, 0);

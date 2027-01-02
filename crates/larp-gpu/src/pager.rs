@@ -1346,10 +1346,37 @@ impl Locked<'_> {
         if self.used().checked_add(bytes).is_some_and(|used| used <= self.budget()) {
             return true;
         }
+        if self.relieve(bytes) {
+            return true;
+        }
         self.starve();
         add(REFUSED_BUDGET, 1);
         refused_for_budget();
         false
+    }
+    /// Lets a refused request through while the title has begun no frame
+    /// for [`RELIEF_AFTER_MS`] ([`relief`]): the budget becomes what the
+    /// request needs, under the title's lock as its pager reads it.
+    fn relieve(&self, bytes: u64) -> bool {
+        let (used, budget) = (self.used(), self.budget());
+        let Some(next) = relief(used, budget, bytes, TITLE_OWN.load(Relaxed), crate::stall::stalled_ms()) else {
+            return false;
+        };
+        // SAFETY: the title's pool budget, eight bytes in its image, written under its lock.
+        unsafe { (self.0.budget as *mut u64).write_volatile(next) };
+        if RELIEVED.fetch_add(1, Relaxed) == 0 {
+            crate::stall::later(move || {
+                tracing::warn!(
+                    "streamed memory: the title has begun no frame for {} s with its pool at the lowered budget \
+                     ({} MB); the budget follows what it asks for, up to the title's own, until frames come again \
+                     (first request: {} KB over)",
+                    RELIEF_AFTER_MS / 1000,
+                    budget >> 20,
+                    (used + bytes).saturating_sub(budget) >> 10
+                );
+            });
+        }
+        true
     }
     fn starve(&self) {
         // SAFETY: the title's flag, a byte in its image.
@@ -3028,6 +3055,34 @@ pub(crate) fn pressure_sample() -> Option<(u64, u64, u64, u64)> {
 // any heap is made. That room, less the allocator's one spare heap, counts
 // as room under the target.
 
+/// The title's own pool budget as it was found, before any trim; 0: not known.
+static TITLE_OWN: AtomicU64 = AtomicU64::new(0);
+/// Requests let through by [`relief`] in this run.
+static RELIEVED: AtomicU64 = AtomicU64::new(0);
+/// No frame begun for this long is a blocking load that does not end, not a slow frame.
+const RELIEF_AFTER_MS: u64 = 3_000;
+
+/// The pool budget that lets a refused request of `bytes` through, where one
+/// is due: the budget was lowered under the title's `own`
+/// (`LARP_POOL_FLOOR_TRIM_MB`, the hold near the card's budget) and the title
+/// has begun no frame for [`RELIEF_AFTER_MS`].
+///
+/// A scene the title loads in one go, with no frame in between (a mission's
+/// cutscene), can need more than the lowered budget holds. The title then
+/// lets go and asks again without end, nothing it let go of is released (that
+/// happens between frames), the process's card memory grows by gigabytes and
+/// after half a minute the title's own watchdog ends the run. Going over the
+/// card's budget for that scene costs frame rate; not loading it costs the run.
+fn relief(used: u64, budget: u64, bytes: u64, own: u64, stalled_ms: u64) -> Option<u64> {
+    if stalled_ms < RELIEF_AFTER_MS || budget >= own {
+        return None;
+    }
+    // The title's budgets are multiples of 64 KiB.
+    let next = used.checked_add(bytes)?.checked_add(0xFFFF)? & !0xFFFF;
+    // A request the title's own budget would refuse too stays refused.
+    (next > budget && next <= own).then_some(next)
+}
+
 /// The title's own pool budget, and the most the elastic one rises to (the
 /// arena's size where it is larger); 0: the arena is not open, nothing moves.
 static ELASTIC_BASE: AtomicU64 = AtomicU64::new(0);
@@ -3051,6 +3106,7 @@ fn elastic_arm(arena: u64) {
     // without its lock, for the elastic budget's bounds.
     let own = unsafe { (title().budget as *const u64).read_volatile() };
     let floor = pool_floor(own, floor_trim());
+    TITLE_OWN.store(own, Relaxed);
     if floor < own {
         // SAFETY: init is paused in the pager's open, before any hand-out
         // (as `lower_categories`): the pool holds nothing yet, so no budget
@@ -3132,6 +3188,57 @@ fn elastic_next(
     budget
 }
 
+/// `LARP_POOL_HOLD_NEAR_BUDGET_MB`: within how many MiB of the system's budget the
+/// card's use stops the pool from growing, in bytes. Unset, empty, zero or
+/// not a number: never, the pool keeps its budget as before.
+///
+/// On a card where the pool at its floor and the rest of the title together
+/// run a few hundred MiB under the system's budget, the pool filling up is
+/// what takes the card past that budget. Windows then moves part of the
+/// title's memory to the PC's and the frame rate stays low for the rest of
+/// the run (the budget's own target cannot prevent it: the floor is the
+/// least the pool's budget gets).
+fn hold_margin_setting(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok()).map_or(0, |mb| mb.min(2048) << 20)
+}
+
+fn hold_margin() -> u64 {
+    static MARGIN: OnceLock<u64> = OnceLock::new();
+    *MARGIN.get_or_init(|| hold_margin_setting(std::env::var("LARP_POOL_HOLD_NEAR_BUDGET_MB").ok().as_deref()))
+}
+
+/// The hold's release lies this far further under the system's budget, so
+/// the pool's budget does not go down and up on the same samples.
+const HOLD_RELEASE: u64 = 128 << 20;
+/// A held budget's way back up to `base`, a frame.
+const HOLD_STEP: u64 = 8 << 20;
+
+/// The pool's budget while the card's use is within `margin` of the system's
+/// budget: the pool's use and what still fits the texture heaps' free space
+/// (`room`, no heap is made for it), never over `base`, never under the use
+/// (a budget at the use refuses only what is new, as a full pool does).
+/// Further than `margin` and [`HOLD_RELEASE`] under it, a held budget rises
+/// back to `base` by [`HOLD_STEP`]. `None`: the hold has nothing to say.
+fn hold_near_budget(
+    budget: u64, base: u64, used: u64, card: u64, card_budget: u64, room: u64, margin: u64,
+) -> Option<u64> {
+    if margin == 0 || card_budget == 0 || budget > base {
+        return None;
+    }
+    if card.saturating_add(margin) >= card_budget {
+        // The title's budgets are multiples of 64 KiB.
+        let fits = used.saturating_add(room).saturating_add(0xFFFF) & !0xFFFF;
+        return Some(budget.min(fits.max(used)).min(base));
+    }
+    if budget < base {
+        if card.saturating_add(margin).saturating_add(HOLD_RELEASE) < card_budget {
+            return Some(budget.saturating_add(HOLD_STEP).min(base));
+        }
+        return Some(budget);
+    }
+    None
+}
+
 /// Pressure-aware elastic step when a live DXGI `card_budget` is present:
 /// never lowers `budget` below `base` ([`ELASTIC_BASE`], avoiding mid-flight
 /// sub-base retry refusal storms), blocks upward growth above `base` whenever
@@ -3152,6 +3259,9 @@ fn elastic_next_for_card(
 ) -> u64 {
     let over_budget = card_budget != 0 && card > card_budget;
     let at_or_over_target = card_budget != 0 && card >= target;
+    if let Some(held) = hold_near_budget(budget, base, used, card, card_budget, room, hold_margin()) {
+        return held;
+    }
     if over_budget || at_or_over_target {
         if budget <= base {
             return budget;
@@ -6359,5 +6469,54 @@ mod tests {
         assert_eq!(TEST_USED.load(Relaxed), 0);
         assert_all_waiters_zero();
         assert_eq!(BREACHES.load(Relaxed), breaches_before);
+    }
+
+    #[test]
+    fn the_pool_is_held_near_the_systems_budget_only_when_asked() {
+        const MIB: u64 = 1 << 20;
+        let (base, budget) = (2982 * MIB, 6937 * MIB);
+        let margin = hold_margin_setting(Some("192"));
+        assert_eq!(margin, 192 * MIB);
+        assert_eq!(hold_margin_setting(None), 0);
+        assert_eq!(hold_margin_setting(Some("x")), 0);
+        // Not asked for: nothing, whatever the card's use.
+        assert_eq!(hold_near_budget(base, base, 2500 * MIB, 6900 * MIB, budget, 0, 0), None);
+        // Far under the budget with the budget at its base: nothing.
+        assert_eq!(hold_near_budget(base, base, 2500 * MIB, 6500 * MIB, budget, 0, margin), None);
+        // Within the margin: the budget comes down to the pool's use, no further.
+        assert_eq!(hold_near_budget(base, base, 2500 * MIB, 6800 * MIB, budget, 0, margin), Some(2500 * MIB));
+        // What the heaps' free space takes without a new heap is left to the pool.
+        assert_eq!(hold_near_budget(base, base, 2500 * MIB, 6800 * MIB, budget, 100 * MIB, margin), Some(2600 * MIB));
+        assert_eq!(hold_near_budget(base, base, 2500 * MIB, 6800 * MIB, budget, 900 * MIB, margin), Some(base));
+        // A full pool stays where it is, and a held budget never goes up while near.
+        assert_eq!(hold_near_budget(base, base, base, 6800 * MIB, budget, 0, margin), Some(base));
+        assert_eq!(hold_near_budget(2400 * MIB, base, 2500 * MIB, 6800 * MIB, budget, 0, margin), Some(2400 * MIB));
+        // Between the margin and the release: held where it is.
+        assert_eq!(hold_near_budget(2500 * MIB, base, 2500 * MIB, 6700 * MIB, budget, 0, margin), Some(2500 * MIB));
+        // Further under: back up by a step a frame, to the base and not over it.
+        assert_eq!(hold_near_budget(2500 * MIB, base, 2500 * MIB, 6500 * MIB, budget, 0, margin), Some(2508 * MIB));
+        assert_eq!(hold_near_budget(base - MIB, base, 2500 * MIB, 6500 * MIB, budget, 0, margin), Some(base));
+        // An elastically raised budget is the other rules' business.
+        assert_eq!(hold_near_budget(base + 64 * MIB, base, 2500 * MIB, 6800 * MIB, budget, 0, margin), None);
+        // No budget from the system: nothing.
+        assert_eq!(hold_near_budget(base, base, 2500 * MIB, 6800 * MIB, 0, 0, margin), None);
+    }
+
+    #[test]
+    fn a_load_with_no_frame_gets_its_room_up_to_the_titles_own_budget() {
+        const MIB: u64 = 1 << 20;
+        let (own, lowered) = (3977 * MIB, 2982 * MIB);
+        // Frames are coming: a refusal stays a refusal.
+        assert_eq!(relief(lowered - MIB, lowered, 4 * MIB, own, 0), None);
+        assert_eq!(relief(lowered - MIB, lowered, 4 * MIB, own, RELIEF_AFTER_MS - 1), None);
+        // No frame for long enough: the budget becomes what the request needs, on a 64 KiB line.
+        assert_eq!(relief(lowered - MIB, lowered, 4 * MIB, own, RELIEF_AFTER_MS), Some(lowered + 3 * MIB));
+        assert_eq!(relief(lowered, lowered, 1, own, 60_000), Some(lowered + 0x10000));
+        // Never over the title's own budget, and nothing where the budget was not lowered.
+        assert_eq!(relief(own - MIB, own - MIB, 4 * MIB, own, 60_000), None);
+        assert_eq!(relief(own - MIB, lowered, MIB, own, 60_000), Some(own));
+        assert_eq!(relief(own - MIB, lowered, 2 * MIB, own, 60_000), None);
+        assert_eq!(relief(own, own, MIB, own, 60_000), None);
+        assert_eq!(relief(0, 0, MIB, 0, 60_000), None);
     }
 }
